@@ -36,6 +36,7 @@
 #include "mem/ruby/network/garnet/InputUnit.hh"
 #include "mem/ruby/network/garnet/OutputUnit.hh"
 #include "mem/ruby/network/garnet/Router.hh"
+#include "mem/ruby/network/garnet/flit.hh"
 
 namespace gem5
 {
@@ -45,7 +46,33 @@ namespace ruby
 
 namespace garnet
 {
+namespace
+{
+// 计算 invc 队头的包可以使用的输出 VC 范围 [lo, hi)。
+// 默认是它所属 vnet 的全部 VC，和原版行为一致；
+// routing-algorithm=3 时，XY 的包只用前一半，YX 的包只用后一半，
+// 两类包不共用 buffer，各自的依赖图无环。
+void
+outvcRange(Router *router, int inport, int invc, int vc_per_vnet,
+           int &lo, int &hi)
+{
+    int vnet = invc / vc_per_vnet;
+    lo = vnet * vc_per_vnet;
+    hi = lo + vc_per_vnet;
 
+    if (router->get_net_ptr()->getRoutingAlgorithm() != CUSTOM_VCSPLIT_)
+        return;
+
+    int half = vc_per_vnet / 2;
+    fatal_if(half == 0, "routing-algorithm=3 needs --vcs-per-vnet >= 2\n");
+
+    flit *t_flit = router->getInputUnit(inport)->peekTopFlit(invc);
+    if (isYXRoute(t_flit->get_route()))
+        lo += half;
+    else
+        hi = lo + half;
+}
+} // anonymous namespace
 SwitchAllocator::SwitchAllocator(Router *router)
     : Consumer(router)
 {
@@ -297,13 +324,16 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
         // needs outvc
         // this is only true for HEAD and HEAD_TAIL flits.
 
-        if (output_unit->has_free_vc(vnet)) {
-
-            has_outvc = true;
-
-            // each VC has at least one buffer,
-            // so no need for additional credit check
-            has_credit = true;
+        int lo, hi;
+        outvcRange(m_router, inport, invc, m_vc_per_vnet, lo, hi);
+        for (int vc = lo; vc < hi; vc++) {
+            if (output_unit->is_vc_idle(vc, curTick())) {
+                has_outvc = true;
+                // each VC has at least one buffer,
+                // so no need for additional credit check
+                has_credit = true;
+                break;
+            }
         }
     } else {
         has_credit = output_unit->has_credit(outvc);
@@ -337,13 +367,24 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
     return true;
 }
 
-// Assign a free VC to the winner of the output port.
+
+   // Assign a free VC to the winner of the output port.
 int
 SwitchAllocator::vc_allocate(int outport, int inport, int invc)
 {
-    // Select a free VC from the output port
-    int outvc =
-        m_router->getOutputUnit(outport)->select_free_vc(get_vnet(invc));
+    auto output_unit = m_router->getOutputUnit(outport);
+
+    int lo, hi;
+    outvcRange(m_router, inport, invc, m_vc_per_vnet, lo, hi);
+
+    int outvc = -1;
+    for (int vc = lo; vc < hi; vc++) {
+        if (output_unit->is_vc_idle(vc, curTick())) {
+            output_unit->set_vc_state(ACTIVE_, vc, curTick());
+            outvc = vc;
+            break;
+        }
+    }
 
     // has to get a valid VC since it checked before performing SA
     assert(outvc != -1);

@@ -220,6 +220,8 @@ RoutingUnit::outportCompute(RouteInfo route, int inport,
         // any custom algorithm
         case CUSTOM_: outport =
             outportComputeCustom(route, inport, inport_dirn); break;
+        case CUSTOM_VCSPLIT_: outport =
+            outportComputeCustom(route, inport, inport_dirn); break;
         default: outport =
             lookupRoutingTable(route.vnet, route.net_dest); break;
     }
@@ -294,14 +296,44 @@ RoutingUnit::outportComputeXY(RouteInfo route,
     return m_outports_dirn2idx[route.vnet][outport_dirn];
 }
 
-// Template for implementing custom routing algorithm
-// using port directions. (Example adaptive)
+// 自定义路由：XY 和 YX 混合。
+// 单独的 XY 或 YX 都无死锁，但混在一起会出现所有方向的转弯，
+// 依赖图可以成环，高负载下会发生路由死锁。
 int
 RoutingUnit::outportComputeCustom(RouteInfo route,
                                  int inport,
                                  PortDirection inport_dirn)
 {
-    panic("%s placeholder executed", __FUNCTION__);
+    PortDirection outport_dirn = "Unknown";
+
+    int num_cols = m_router->get_net_ptr()->getNumCols();
+    assert(num_cols > 0);
+
+    int my_id = m_router->get_id();
+    int my_x = my_id % num_cols;
+    int my_y = my_id / num_cols;
+
+    int dest_id = route.dest_router;
+    int dest_x = dest_id % num_cols;
+    int dest_y = dest_id / num_cols;
+
+    int x_hops = abs(dest_x - my_x);
+    int y_hops = abs(dest_y - my_y);
+    assert(!(x_hops == 0 && y_hops == 0));
+
+    // XY：X 方向没走完就走 X；YX：Y 方向走完了才走 X
+    bool go_x = isYXRoute(route) ? (y_hops == 0) : (x_hops > 0);
+
+    if (go_x) {
+        outport_dirn = (dest_x > my_x) ? "East" : "West";
+    } else {
+        outport_dirn = (dest_y > my_y) ? "North" : "South";
+    }
+
+    fatal_if(m_outports_dirn2idx[route.vnet].count(outport_dirn) == 0,
+             "Router %d: no outport for vnet %d dirn %s\n",
+             m_router->get_id(), route.vnet, outport_dirn);
+    return m_outports_dirn2idx[route.vnet][outport_dirn];
 }
 
 } // namespace garnet
